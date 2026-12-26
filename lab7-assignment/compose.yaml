@@ -1,0 +1,120 @@
+name: exam-system
+
+x-app: &app
+  build: .
+  image: exam-system:latest
+  init: true            # forwards stop signals to Python
+  restart: unless-stopped
+
+x-amqp: &amqp
+  AMQP_URL: amqp://${RABBITMQ_USER}:${RABBITMQ_PASSWORD}@rabbitmq:5672/%2F
+
+x-http-check: &check
+  interval: 5s
+  timeout: 3s
+  retries: 3
+  start_period: 10s
+
+services:
+  rabbitmq:
+    image: rabbitmq:3-management
+    hostname: rabbitmq
+    restart: unless-stopped
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD}
+    ports:
+      - "127.0.0.1:${RABBITMQ_UI_PORT}:15672"   # web page only; AMQP stays internal
+    volumes:
+      - rabbit-data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "check_port_connectivity"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  room-booking:
+    <<: *app
+    command: uvicorn main:app --app-dir room-booking-service --host 0.0.0.0 --port 8000
+    environment:
+      ROOM_DB_PATH: /data/room_booking.db
+      FAILURE_RATE: ${ROOM_FAILURE_RATE}
+    volumes:
+      - room-data:/data
+    healthcheck:
+      <<: *check
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/ready', timeout=2)"]
+
+  exam-scheduler:
+    <<: *app
+    command: uvicorn main:app --app-dir exam-scheduler-service --host 0.0.0.0 --port 8001
+    environment:
+      <<: *amqp
+      ROOM_BOOKING_URL: http://room-booking:8000
+      REQUEST_TIMEOUT: ${REQUEST_TIMEOUT}
+      MAX_RETRIES: ${MAX_RETRIES}
+      BACKOFF_BASE_SECONDS: ${BACKOFF_BASE_SECONDS}
+      IDEMPOTENCY_DB: /data/idempotency.db
+    ports:
+      - "${SCHEDULER_PORT}:8001"
+    volumes:
+      - scheduler-data:/data
+    healthcheck:
+      <<: *check
+      # localhost here is the container checking itself, not another service.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8001/health/ready', timeout=2)"]
+    depends_on:
+      room-booking:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+
+  notifier:
+    <<: *app
+    command: python notifier.py
+    deploy:
+      replicas: ${NOTIFIER_REPLICAS}
+    environment:
+      <<: *amqp
+      DATA_DIR: /data
+      NOTIFIER_FAILURE_RATE: ${NOTIFIER_FAILURE_RATE}
+      NOTIFIER_WORK_SECONDS: ${NOTIFIER_WORK_SECONDS}
+    volumes:
+      - notifier-data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  timetable:
+    <<: *app
+    command: python timetable.py
+    environment:
+      <<: *amqp
+      DATA_DIR: /data
+    volumes:
+      - timetable-data:/data
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+  # Not started by "up". Use: docker compose run --rm client <command>
+  client:
+    <<: *app
+    profiles: [tools]
+    restart: "no"
+    entrypoint: python exams-client/exams.py
+    environment:
+      EXAM_SCHEDULER_URL: http://exam-scheduler:8001
+      CLIENT_TIMEOUT: "15"
+      CLIENT_LOG: /tmp/client.jsonl
+    depends_on:
+      exam-scheduler:
+        condition: service_healthy
+
+volumes:
+  rabbit-data:
+  room-data:
+  scheduler-data:
+  notifier-data:
+  timetable-data:

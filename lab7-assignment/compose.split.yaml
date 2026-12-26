@@ -1,0 +1,6 @@
+# Step 4 experiment only: every Room Booking copy gets its OWN database,
+# as it would on separate servers.
+services:
+  room-booking:
+    environment:
+      ROOM_DB_PATH: /tmp/room_booking.db
